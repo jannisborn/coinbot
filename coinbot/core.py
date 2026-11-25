@@ -436,7 +436,7 @@ class CoinBot:
             await self.search_coin_in_db(update, context)
 
     async def report_staged(self, update: Update):
-        tdf = self.db.df[self.db.df.Staged]
+        tdf = self.db.df[self.db.df["Staged"].fillna(False)]
         if len(tdf) == 0:
             await update.message.reply_text(
                 "No coins are currently staged", parse_mode="Markdown"

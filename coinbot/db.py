@@ -54,7 +54,7 @@ class DataBase:
         self.df.insert(6, "Collected", pd.NA)
         self.df.insert(7, "Collector", pd.NA)
         self.df.insert(5, "Created", pd.NA)
-        self.df.insert(10, "Staged", pd.NA)
+        self.df.insert(10, "Staged", False)
         self.latest_df = pd.read_csv(self.latest_csv_path).fillna(pd.NA)
         self.latest_df["Staged"] = (
             self.latest_df["Staged"].fillna(False).infer_objects(copy=False)
@@ -128,6 +128,8 @@ class DataBase:
                 raise ValueError(f"Old row {matched_old_row} diverges from new row {r}")
 
             self.df.at[i, "Staged"] = matched_old_row.Staged
+            if matched_old_row.Staged:
+                self.df.at[i, "Collector"] = matched_old_row.Collector
 
         # Reset staged values if new coins were added to DB
         if added_coins:
