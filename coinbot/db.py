@@ -391,6 +391,65 @@ class DataBase:
         report = "\n".join(report_lines)
         return report
 
+    def completed_slices(
+        self, country: str, year: int, value: str, source: Optional[str]
+    ):
+        """Return complete regular-coin slices containing the given coin.
+
+        Staged coins count as collected, including staged coins that the workbook
+        still marks unavailable. Other unavailable coins are excluded.
+        """
+        coins = self.df[~self.df["Special"]]
+        same_country = coins["Country"] == country
+        same_year = coins["Year"] == year
+        same_value = coins["Coin Value"] == value
+        country_name = country.title()
+
+        if country == "germany":
+            same_mint = (coins["Source"] == source).fillna(False)
+            mint = source.upper()
+            slices = [
+                (1, f"Germany {year}, mint {mint} (all values)",
+                 same_country & same_year & same_mint),
+                (1, f"Germany {value}, mint {mint} (all years)",
+                 same_country & same_value & same_mint),
+                (1, f"Germany {year} {value} (all mints)",
+                 same_country & same_year & same_value),
+                (2, f"Germany {year} (all values and mints)",
+                 same_country & same_year),
+                (2, f"Germany {value} (all years and mints)",
+                 same_country & same_value),
+                (2, f"Germany mint {mint} (all years and values)",
+                 same_country & same_mint),
+            ]
+        else:
+            slices = [
+                (1, f"{country_name} {year} (all values)", same_country & same_year),
+                (1, f"{country_name} {value} (all years)", same_country & same_value),
+                (2, f"{country_name} (all years and values)", same_country),
+            ]
+
+        # A global year/value slice has a mint dimension when Germany is tracked.
+        germany_in_year = ((coins["Country"] == "germany") & same_year).any()
+        slices.append(
+            (2 if germany_in_year else 1, f"{year} {value} (all countries)",
+             same_year & same_value)
+        )
+        if not germany_in_year:
+            slices.append((2, f"{year} (all countries and values)", same_year))
+
+        staged = coins["Staged"].astype("boolean").fillna(False)
+        status = coins["Status"].fillna("")
+        available = status.ne("unavailable") | staged
+        complete = status.eq("collected") | staged
+        completed = {}
+        for dimensions, name, selection in slices:
+            included = selection & available
+            count = int(included.sum())
+            if count and not (included & ~complete).any():
+                completed[(dimensions, name)] = count
+        return completed
+
     def status_delta(self, year: int, value: str, country: str):
         """
         Sends a collection status update message to the user based on the
