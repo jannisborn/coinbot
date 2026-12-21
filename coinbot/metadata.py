@@ -22,6 +22,7 @@ coin_values = [
 
 eurozone = [
     "Belgium",
+    "Bulgaria",
     "Germany",
     "Estonia",
     "Finland",
