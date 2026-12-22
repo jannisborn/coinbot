@@ -859,6 +859,11 @@ class CoinBot:
             ]
         assert len(row_indexes) == 1, f"More than one row {len(row_indexes)}"
 
+        completed_before = (
+            self.db.completed_slices(country, year, value, source)
+            if not is_special
+            else {}
+        )
         self.db.df.at[row_indexes[0], "Staged"] = True
         self.db.df.at[row_indexes[0], "Collector"] = self.user_prefs[user_id][
             "username"
@@ -866,6 +871,26 @@ class CoinBot:
         # NOTE: In case coin was previously unavailable (e.g., because it is new), now set to missing, otherwise stats are wrong
         self.db.df.at[row_indexes[0], "Status"] = "missing"
         self.db.save_df()
+
+        if not is_special:
+            completed_after = self.db.completed_slices(country, year, value, source)
+            newly_completed = [
+                (dimensions, name, count)
+                for (dimensions, name), count in completed_after.items()
+                if (dimensions, name) not in completed_before
+            ]
+            if newly_completed:
+                newly_completed.sort(key=lambda item: -item[0])
+                if newly_completed[0][0] == 2:
+                    celebration = "🏆🥇🤩 Incredible! You completed a major collection milestone!"
+                else:
+                    celebration = "🏆 You completed a coin collection!"
+                for dimensions, name, count in newly_completed:
+                    icon = "🏆🥇🤩" if dimensions == 2 else "🏆"
+                    coin_word = "coin" if count == 1 else "coins"
+                    celebration += f"\n{icon} {name}: {count} {coin_word}"
+                celebration += "\nAll available coins are collected or staged!"
+                await self.return_message(update, celebration)
 
         if self.slack:
             match = get_tuple(country, year, source, value=value, isspecial=is_special, name=name)
