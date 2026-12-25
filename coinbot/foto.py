@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import TelegramError
 
-from coinbot.metadata import coin_values, countries
+from coinbot.metadata import coin_values
 from coinbot.utils import CURRENT_YEAR
 
 VALUES = dict(zip((1, 2, 5, 10, 20, 50, 100, 200), coin_values, strict=True))
@@ -37,6 +37,32 @@ class CoinPhoto(BaseModel):
     special: bool | None
     subject: str
 
+    def validation_error(self, df) -> str | None:
+        """Check known fields against issued coins, allowing unresolved values and mints."""
+        if not self.year:
+            return "The issue year is missing."
+        if self.year > CURRENT_YEAR:
+            return f"The issue year cannot be later than {CURRENT_YEAR}."
+        issued = df[(df.Country == (self.country or "").lower()) & (df.Status != "unavailable")]
+        if issued.empty:
+            return f"The spreadsheet has no issued coins for {self.country}."
+        first = issued.Year.min()
+        if self.year < first:
+            return f"The earliest issue year for {self.country} is {first}."
+        matches = issued[(issued.Year == self.year) & (issued.Special == self.special)]
+        if matches.empty:
+            kind = "commemorative" if self.special else "regular"
+            return f"No {kind} coins are listed for {self.country} in {self.year}."
+        if self.country == "Germany" and self.mint:
+            matches = matches[matches.Source == self.mint.lower()]
+            if matches.empty:
+                return f"Mint {self.mint} is not listed for this year and coin type."
+        if self.values and not self.special:
+            available = matches["Coin Value"].unique()
+            if not any(VALUES[c].lower() in available for c in self.values):
+                return f"The listed denominations for this issue are {', '.join(available)}."
+        return None
+
     def description(self):
         """Format a resolved coin as a regular or Special text query."""
         if self.special:
@@ -51,7 +77,7 @@ class CoinPhoto(BaseModel):
         return text
 
 
-def recognize(client, model, jpeg):
+def recognize(client, model, jpeg, feedback=""):
     """Send only the photo bytes, never the Telegram URL or conversation history."""
     schema = CoinPhoto.model_json_schema()
     data = base64.b64encode(jpeg).decode()
@@ -63,7 +89,7 @@ def recognize(client, model, jpeg):
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": PROMPT + json.dumps(schema)},
+                    {"type": "text", "text": PROMPT + json.dumps(schema) + feedback},
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{data}"}},
                 ],
             }
@@ -82,7 +108,7 @@ class PhotoLookup:
         self.bot = bot
 
     async def handle(self, update, context):
-        """Recognize the largest photo and apply any denomination in its caption."""
+        """Check the photo against the spreadsheet and retry one invalid prediction."""
         message = update.message
         prefs = self.bot.user_prefs.get(message.from_user.id)
         if not prefs:
@@ -95,42 +121,56 @@ class PhotoLookup:
         # A newer photo supersedes pending buttons and slow responses from this user.
         request = {}
         context.user_data["foto"] = request
+        caption = (message.caption or "").lower().strip()
+        value = next((c for c, label in VALUES.items() if caption == label.lower()), None)
+        feedback = ""
         try:
             photo = await message.photo[-1].get_file()
             jpeg = await photo.download_as_bytearray()
-            coin = await asyncio.to_thread(
-                recognize, self.bot.eu_llm.client, self.bot.base_llm, jpeg
-            )
+            for attempt in range(2):
+                coin = await asyncio.to_thread(
+                    recognize, self.bot.eu_llm.client, self.bot.base_llm, jpeg, feedback
+                )
+                if context.user_data.get("foto") is not request:
+                    return
+                coin.country = (coin.country or "").strip().title()
+                if not coin.country or coin.special is None:
+                    await self.bot.return_message(
+                        update, "Please send a clear photo of the national side of one euro coin."
+                    )
+                    return
+                if value:
+                    coin.values = [value]
+                    if value != 200:
+                        coin.special = False
+                error = coin.validation_error(self.bot.db.df)
+                if not error:
+                    break
+                if attempt:
+                    await self.bot.return_message(
+                        update,
+                        "I still couldn't match this coin to the spreadsheet. Please type the coin details or send a clearer photo.",
+                    )
+                    return
+                feedback = (
+                    f"\nPrevious prediction: {coin.model_dump_json()}\n{error} "
+                    "Recheck the original photo, especially the country and issue year. "
+                    "Return only the corrected JSON. Leave unreadable fields unknown."
+                )
+                await self.bot.return_message(
+                    update,
+                    "My first prediction didn't match the spreadsheet. Please wait while I check the photo again.",
+                )
+                if context.user_data.get("foto") is not request:
+                    return
         except (APIError, TelegramError, ValueError) as exc:
             logger.warning("Photo lookup failed ({})", type(exc).__name__)
-            coin = None
-
-        if context.user_data.get("foto") is not request:
-            return
-        if coin is None:
-            await self.bot.return_message(
-                update, "I couldn't read the photo. Try again or type the coin details."
-            )
-            return
-        coin.country = (coin.country or "").strip().title()
-        if coin.country not in countries or coin.special is None:
-            await self.bot.return_message(
-                update, "Please send a clear photo of the national side of one euro coin."
-            )
-            return
-        if not coin.year or not 1999 <= coin.year <= CURRENT_YEAR:
-            await self.bot.return_message(
-                update,
-                f"I see {coin.country}, but couldn't read the issue year. Please send a closer photo or type the full coin details.",
-            )
+            if context.user_data.get("foto") is request:
+                await self.bot.return_message(
+                    update, "I couldn't read the photo. Try again or type the coin details."
+                )
             return
 
-        caption = (message.caption or "").lower().strip()
-        for cents, label in VALUES.items():
-            if caption == label.lower():
-                coin.values = [cents]
-                if cents != 200:
-                    coin.special = False
         await self.resolve(update, context, request, coin)
 
     async def resolve(self, update, context, request, coin):
@@ -146,8 +186,12 @@ class PhotoLookup:
             text = coin.description()
             await self.bot.return_message(
                 update,
-                f"🪙 I read `{text}`. If needed, type a corrected description before staging.",
+                "🪙 Here is my prediction. If needed, copy it and send a corrected description before staging.",
             )
+            if context.user_data.get("foto") is not request:
+                return
+            # Keep the query verbatim even when other replies are translated.
+            await self.bot._message(update).reply_text(text)
             if context.user_data.get("foto") is request:
                 context.user_data.pop("foto")
                 await self.bot.search_coin_in_db(update, context, message=text)

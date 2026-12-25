@@ -8,7 +8,7 @@ from telegram import Bot, Update
 
 from coinbot.core import CoinBot
 from coinbot.foto import CoinPhoto, PhotoLookup
-from coinbot.utils import fuzzy_search_country
+from coinbot.utils import CURRENT_YEAR, fuzzy_search_country
 
 
 class PhotoTests(unittest.IsolatedAsyncioTestCase):
@@ -18,6 +18,18 @@ class PhotoTests(unittest.IsolatedAsyncioTestCase):
         self.bot.base_llm = "accounts/fireworks/models/deepseek-v4p1-flash-1017"
         self.bot.eu_llm = Mock()
         self.bot.ger_llm = Mock()
+        self.bot.db = SimpleNamespace(
+            df=pd.DataFrame(
+                [
+                    ("germany", 2002, "2 cent", "d", False, "missing"),
+                    ("germany", 2002, "5 cent", "d", False, "collected"),
+                    ("italy", 2001, "2 euro", None, False, "unavailable"),
+                    ("italy", 2002, "2 euro", None, False, "collected"),
+                    ("italy", 2002, "1 euro", None, False, "unavailable"),
+                ],
+                columns=["Country", "Year", "Coin Value", "Source", "Special", "Status"],
+            )
+        )
         self.bot.search_coin_in_db = AsyncMock(wraps=self.bot.search_coin_in_db)
         self.photos = PhotoLookup(self.bot)
         self.context = SimpleNamespace(user_data={})
@@ -103,6 +115,41 @@ class PhotoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.log.call_args.args[0], "[photo]")
         self.assertIn("last_found_coin", self.bot.user_prefs[1])
         self.assertFalse(self.bot.db.df.at[0, "Staged"])
+        self.completions.assert_called_once()
+        messages = [call.kwargs["text"] for call in self.telegram.send_message.await_args_list]
+        self.assertIn("prediction", messages[0])
+        self.assertEqual(messages[1], "Italy 2002 50 Cent")
+
+    async def test_invalid_year_retries_once_with_feedback(self):
+        self.bot.search_coin_in_db = AsyncMock()
+        coin = CoinPhoto(
+            country="Italy", year=2001, mint=None, values=[200], special=False, subject=""
+        )
+
+        def response(year):
+            content = coin.model_copy(update={"year": year}).model_dump_json()
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
+            )
+
+        self.completions.side_effect = [response(2001), response(2002)]
+        await self.photo()
+        first, retry = [c.kwargs["messages"][0]["content"] for c in self.completions.call_args_list]
+        self.assertEqual(first[1], retry[1])
+        self.assertIn("2001", retry[0]["text"])
+        self.assertIn("earliest issue year for Italy is 2002", retry[0]["text"])
+        messages = [c.kwargs["text"] for c in self.telegram.send_message.await_args_list]
+        self.assertIn("wait", messages[0])
+        self.assertEqual(messages[-1], "Italy 2002 2 Euro")
+        self.bot.search_coin_in_db.assert_awaited_once()
+
+    async def test_second_invalid_prediction_stops_before_lookup(self):
+        for year, value in [(1997, 200), (CURRENT_YEAR + 1, 200), (2002, 100), (2002, 50)]:
+            with self.subTest(year=year, value=value):
+                self.completions.reset_mock()
+                await self.photo(country="Italy", year=year, mint=None, values=[value])
+                self.assertEqual(self.completions.call_count, 2)
+                self.bot.search_coin_in_db.assert_not_awaited()
 
     async def test_value_then_mint_and_expired_buttons(self):
         self.bot.search_coin_in_db = AsyncMock()
@@ -121,6 +168,9 @@ class PhotoTests(unittest.IsolatedAsyncioTestCase):
         self.bot.search_coin_in_db.assert_awaited_once()
         self.assertEqual(
             self.bot.search_coin_in_db.await_args.kwargs["message"], "Germany 2002 5 Cent D"
+        )
+        self.assertEqual(
+            self.telegram.send_message.await_args.kwargs["text"], "Germany 2002 5 Cent D"
         )
 
     async def test_special_filters_use_sender_and_only_issue_year(self):
