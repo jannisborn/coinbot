@@ -10,7 +10,7 @@ from Levenshtein import distance as levenshtein
 from loguru import logger
 from thefuzz import process as fuzzysearch
 
-from coinbot.metadata import countries_all_languages, country_to_english, germany
+from coinbot.metadata import countries, countries_all_languages, country_to_english, germany
 
 CURRENT_YEAR = date.today().year
 
@@ -207,6 +207,10 @@ def fuzzy_search_country(text: str, threshold: int = 95) -> Tuple[str, str]:
     Returns:
         Tuple consisting of (english_country_name, matched_country_name).
     """
+    # Match the full country first so "San Marino" isn't guessed as Spain.
+    for country in countries:
+        if (text.lower() + " ").startswith(country.lower() + " "):
+            return country.lower(), text[:len(country)]
     for word in text.split():
         dists = [levenshtein(c, word) for c in countries_all_languages]
         if np.min(dists) <= 2:

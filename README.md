@@ -68,6 +68,12 @@ needed. Then it replies with the current status:
 If the coin is missing, the bot offers a Telegram button to stage it. This marks
 the coin as "someone found this, it should arrive soon" and stores who found it.
 
+### Photo Lookup 📷
+
+Send a picture and coinbot uses a VLM to recognize year, country, coin value and mint. You can add caption optionally, e.g. `20 Cent`. 
+If coinbot is uncertain, it prompts you to complete e.g., coin value.
+Check the displayed description before staging. To correct it, send the full description as text.
+
 ### Series Reports 📋
 
 Start a message with `Series` to inspect a larger group of coins:

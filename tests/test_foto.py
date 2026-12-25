@@ -1,0 +1,176 @@
+import unittest
+from collections import defaultdict
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import pandas as pd
+from telegram import Bot, Update
+
+from coinbot.core import CoinBot
+from coinbot.foto import CoinPhoto, PhotoLookup
+from coinbot.utils import fuzzy_search_country
+
+
+class PhotoTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.bot = CoinBot.__new__(CoinBot)
+        self.bot.user_prefs = {1: {"language": "English", "username": "Collector"}}
+        self.bot.base_llm = "accounts/fireworks/models/deepseek-v4p1-flash-1017"
+        self.bot.eu_llm = Mock()
+        self.bot.ger_llm = Mock()
+        self.bot.search_coin_in_db = AsyncMock(wraps=self.bot.search_coin_in_db)
+        self.photos = PhotoLookup(self.bot)
+        self.context = SimpleNamespace(user_data={})
+        self.telegram = AsyncMock(spec=Bot)
+        self.telegram.get_file.return_value.download_as_bytearray.return_value = b"jpeg"
+        self.telegram.send_message.return_value = SimpleNamespace(chat_id=1, message_id=42)
+        self.message = {
+            "message_id": 10,
+            "date": 123,
+            "chat": {"id": 1, "type": "private"},
+            "from": {"id": 1, "first_name": "Collector", "is_bot": False},
+            "photo": [
+                {"file_id": str(i), "file_unique_id": str(i), "width": i, "height": i}
+                for i in [90, 800]
+            ],
+        }
+        self.completions = self.bot.eu_llm.client.with_options.return_value.chat.completions.create
+        self.log = self.enterContext(patch("coinbot.core.log_to_csv"))
+
+    async def photo(self, caption=None, **fields):
+        defaults = {
+            "country": "Germany",
+            "year": 2002,
+            "mint": "D",
+            "values": [1, 2, 5],
+            "special": False,
+            "subject": "Oak twig",
+        }
+        coin = CoinPhoto(**(defaults | fields))
+        self.completions.return_value.choices = [
+            SimpleNamespace(message=SimpleNamespace(content=coin.model_dump_json()))
+        ]
+        update = Update.de_json(
+            {"update_id": 1, "message": dict(self.message, caption=caption)}, self.telegram
+        )
+        await self.photos.handle(update, self.context)
+
+    async def choose(self, choice, message_id=42):
+        query = {
+            "id": "test",
+            "from": self.message["from"],
+            "chat_instance": "1",
+            "data": f"foto:{choice}",
+            "message": dict(
+                self.message,
+                message_id=message_id,
+                **{"from": {"id": 99, "first_name": "Bot", "is_bot": True}},
+            ),
+        }
+        update = Update.de_json({"update_id": 2, "callback_query": query}, self.telegram)
+        await self.photos.choose(update, self.context)
+
+    async def test_unambiguous_photo_reuses_text_lookup(self):
+        self.bot.eu_llm.return_value = "country: Italy\nyear: 2002\nvalue: 50 cent"
+        self.bot.db = SimpleNamespace(
+            df=pd.DataFrame(
+                [
+                    {
+                        "Country": "italy",
+                        "Year": 2002,
+                        "Coin Value": "50 cent",
+                        "Source": None,
+                        "Special": False,
+                        "Status": "missing",
+                        "Amount": 40,
+                        "Staged": False,
+                        "Collector": None,
+                        "Collected": None,
+                    }
+                ]
+            )
+        )
+        await self.photo(country="Italy", values=[50], mint=None)
+        self.telegram.get_file.assert_awaited_once()
+        self.assertIn("800", str(self.telegram.get_file.await_args))
+        args = self.completions.call_args.kwargs
+        self.assertEqual(args["model"], self.bot.base_llm)
+        self.assertEqual(args["reasoning_effort"], "max")
+        self.assertEqual(args["response_format"]["type"], "json_schema")
+        image = args["messages"][0]["content"][1]["image_url"]["url"]
+        self.assertEqual(image, "data:image/jpeg;base64,anBlZw==")
+        self.bot.eu_llm.assert_called_once_with("Italy 2002 50 Cent", history=False)
+        self.assertEqual(self.log.call_args.args[0], "[photo]")
+        self.assertIn("last_found_coin", self.bot.user_prefs[1])
+        self.assertFalse(self.bot.db.df.at[0, "Staged"])
+
+    async def test_value_then_mint_and_expired_buttons(self):
+        self.bot.search_coin_in_db = AsyncMock()
+        await self.photo(mint=None)
+        self.bot.search_coin_in_db.assert_not_awaited()
+        keyboard = self.telegram.send_message.await_args.kwargs["reply_markup"].inline_keyboard
+        self.assertEqual([b.text for b in keyboard[0][:3]], ["1 Cent", "2 Cent", "5 Cent"])
+        await self.choose("5", message_id=99)
+        await self.choose("123")
+        self.telegram.edit_message_reply_markup.assert_not_awaited()
+        self.telegram.send_message.return_value = SimpleNamespace(chat_id=1, message_id=43)
+        await self.choose("5")
+        self.bot.search_coin_in_db.assert_not_awaited()
+        await self.choose("D", message_id=43)
+        await self.choose("J", message_id=43)
+        self.bot.search_coin_in_db.assert_awaited_once()
+        self.assertEqual(
+            self.bot.search_coin_in_db.await_args.kwargs["message"], "Germany 2002 5 Cent D"
+        )
+
+    async def test_special_filters_use_sender_and_only_issue_year(self):
+        self.bot.db = SimpleNamespace(
+            df=pd.DataFrame(
+                [
+                    {
+                        "Country": "germany",
+                        "Year": 2023,
+                        "Special": True,
+                        "Source": "j",
+                        "Name": "Hamburg",
+                        "Amount": 20,
+                        "Status": "missing",
+                    }
+                ]
+            )
+        )
+        self.bot.vectorstorage = Mock()
+        self.bot.vectorstorage.query.side_effect = lambda text, df: df
+        self.bot.keep_displaying_special = AsyncMock()
+        await self.photo(year=2023, mint=None, values=[], special=True, subject="Hamburg 2024 D")
+        await self.choose("J")
+        self.assertEqual(
+            self.bot.search_coin_in_db.await_args.kwargs["message"],
+            "Special Germany Hamburg 2023 J",
+        )
+        self.assertEqual(self.bot.user_prefs[1]["last_found_coin"][3:6], ("j", True, "Hamburg"))
+        self.assertEqual(fuzzy_search_country("San Marino 2023"), ("san marino", "San Marino"))
+
+    async def test_caption_resolves_value(self):
+        self.bot.search_coin_in_db = AsyncMock()
+        await self.photo(caption="2 cent")
+        self.assertEqual(
+            self.bot.search_coin_in_db.await_args.kwargs["message"], "Germany 2002 2 Cent D"
+        )
+
+    async def test_no_lookup_for_bad_or_incomplete_images(self):
+        await self.photo(year=None)
+        await self.photo(country=None)
+        await self.photo(special=None)
+        self.completions.side_effect = ValueError("private content")
+        await self.photo()
+        self.bot.search_coin_in_db.assert_not_awaited()
+        self.assertNotIn("private content", str(self.telegram.send_message.await_args))
+
+    async def test_first_photo_starts_setup_without_sending_the_image(self):
+        self.bot.user_prefs = defaultdict(dict)
+        await self.photo()
+        self.assertTrue(self.bot.user_prefs[1]["collecting_language"])
+        await self.photo()
+        self.telegram.get_file.assert_not_awaited()
+        self.completions.assert_not_called()

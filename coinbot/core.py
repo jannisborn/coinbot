@@ -23,6 +23,7 @@ from telegram.ext import (
 )
 
 from coinbot.db import DataBase
+from coinbot.foto import PhotoLookup
 from coinbot.llm import (
     INSTRUCTION_MESSAGE_1,
     INSTRUCTION_MESSAGE_2,
@@ -99,6 +100,11 @@ class CoinBot:
         self.dp.add_handler(
             MessageHandler(filters.TEXT & (~filters.COMMAND), self.handle_text_message)
         )
+        photos = PhotoLookup(self)
+        self.dp.add_handler(
+            MessageHandler(filters.UpdateType.MESSAGE & filters.PHOTO, photos.handle, block=False)
+        )
+        self.dp.add_handler(CallbackQueryHandler(photos.choose, pattern=r"^foto:"))
         self.dp.add_handler(CallbackQueryHandler(self.callback_query_handler))
         self.dp.add_error_handler(self.error_handler)
 
@@ -141,11 +147,12 @@ class CoinBot:
 
     @staticmethod
     def _text(update) -> str:
+        """Return the input for CSV logging, using a placeholder for photos."""
         if getattr(update, "callback_query", None) is not None:
             return update.callback_query.data
         if getattr(update, "data", None) is not None:
             return update.data
-        return update.message.text
+        return update.message.text or "[photo]"
 
     def fetch_file(self, link: str) -> bool:
         """
@@ -207,7 +214,7 @@ class CoinBot:
         """
 
         user_id = update.message.from_user.id
-        text = update.message.text.strip()
+        text = (update.message.text or "").strip()
         overwrite_language = text.lower().startswith(
             "language:"
         ) or text.lower().startswith("sprache:")
@@ -367,6 +374,7 @@ class CoinBot:
     async def return_message(
         self, update: Update, text: str, amount: int = 0, reply_markup=None
     ) -> Message:
+        """Send a localized reply and log the input and response."""
         message = self._message(update)
         user_id = self._user_id(update)
         if amount > 0:
@@ -414,6 +422,8 @@ class CoinBot:
         return True
 
     async def handle_text_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Cancel any pending photo prompt and route the user's text."""
+        context.user_data.pop("foto", None)
         if random() < 0.005:
             output = self.joke_llm(update.message.text)
             await self.return_message(update, output)
@@ -649,9 +659,10 @@ class CoinBot:
         return years[0]
 
     async def search_special_coin(self, update: Update, message: str):
+        """Filter commemorative coins and rank matches by subject when provided."""
         # User asked for a special/commemorative coin
         text = message[len("special") :].strip()
-        user_id = update.message.from_user.id
+        user_id = self._user_id(update)
 
         # Extract basic features
         year = await self.get_year_from_full(update, text)
@@ -908,13 +919,15 @@ class CoinBot:
             self.db.status_delta(year=year, value=value, country=country),
         )
 
-    async def search_coin_in_db(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Search for a coin in the database when a message is received."""
+    async def search_coin_in_db(
+        self, update, context: ContextTypes.DEFAULT_TYPE, message: str | None = None
+    ):
+        """Look up a typed description or one obtained from a photo."""
 
         try:
-            user_id = update.message.from_user.id
-            # Parse the message
-            message = update.message.text
+            user_id = self._user_id(update)
+            if message is None:
+                message = update.message.text
             logger.debug(f"Received: {message}")
 
             if message.lower().startswith("special"):
@@ -1047,7 +1060,7 @@ class CoinBot:
             )
 
         except Exception as e:
-            await update.message.reply_text(f"An error occurred: {e}")
+            await self._message(update).reply_text(f"An error occurred: {e}")
 
     def run(self):
         logger.info("Starting bot")
