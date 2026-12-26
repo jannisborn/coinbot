@@ -8,6 +8,8 @@ I'm helping you to identify & collect **rare** EURO coins. Just ask me about a c
 If it's not in the collection, please keep it and give it to Jannis soon, I'm sure he will be happy 🤩 \n
 For example, if you write: \n\n`Spain 2010 1 Euro`\n\n I will tell you that the coin was minted 40 million times but that it's already in Jannis' collection.
 
+You can also send a photo of the national side of one euro coin. I'll use Fireworks to identify it. Add a caption like `20 Cent` to specify its value.
+
 Remember that for German coins you also need to enter the minting site which is a single character (A, D, F, G, J), e.g.,: \n`20 Cent 2021 Germany D`.\
 
 You can also request a list of coins, just start your message with `Series`, for example:
