@@ -71,7 +71,9 @@ the coin as "someone found this, it should arrive soon" and stores who found it.
 ### Photo Lookup 📷
 
 Send a picture and coinbot uses a VLM to recognize year, country, coin value and mint. You can add caption optionally, e.g. `20 Cent`. 
-If coinbot is uncertain, it prompts you to complete e.g., coin value.
+If the denomination or German mint mark is unclear, Coinbot asks you to choose it.
+Coinbot remembers your last eight validated photo readings in memory. To get a
+fresh prediction for the same photo, resend it with the caption `retry`.
 Check the displayed description before staging. To correct it, send the full description as text.
 
 ### Series Reports 📋

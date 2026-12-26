@@ -23,7 +23,7 @@ from telegram.ext import (
 )
 
 from coinbot.db import DataBase
-from coinbot.foto import PhotoLookup
+from coinbot.foto import CoinPhoto, PhotoLookup
 from coinbot.llm import (
     INSTRUCTION_MESSAGE_1,
     INSTRUCTION_MESSAGE_2,
@@ -920,7 +920,8 @@ class CoinBot:
         )
 
     async def search_coin_in_db(
-        self, update, context: ContextTypes.DEFAULT_TYPE, message: str | None = None
+        self, update, context: ContextTypes.DEFAULT_TYPE, message: str | None = None,
+        *, photo: CoinPhoto | None = None,
     ):
         """Look up a typed description or one obtained from a photo."""
 
@@ -933,11 +934,12 @@ class CoinBot:
             if message.lower().startswith("special"):
                 return await self.search_special_coin(update, message)
 
-            no_country = sane_no_country(message)
-            if no_country:
+            if photo is None and sane_no_country(message):
                 message += " Germany "
 
-            if contains_germany(message, threshold=99):
+            if photo is not None:
+                country, year, value, source = photo.regular_fields()
+            elif contains_germany(message, threshold=99):
                 output = self.ger_llm(message).lower()
                 logger.debug(f"German model says {output}")
                 if any([x in output for x in MISS_HINTS]) or any(
@@ -964,7 +966,8 @@ class CoinBot:
                     )
                     return
                 source = None
-            country, year, value = self.extract_features(output)
+            if photo is None:
+                country, year, value = self.extract_features(output)
             logger.debug(f"Features for lookup: {country, year, value, source}")
 
             # Search in the dataframe

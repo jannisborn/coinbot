@@ -83,7 +83,6 @@ class PhotoTests(unittest.IsolatedAsyncioTestCase):
         await self.photos.choose(update, self.context)
 
     async def test_unambiguous_photo_reuses_text_lookup(self):
-        self.bot.eu_llm.return_value = "country: Italy\nyear: 2002\nvalue: 50 cent"
         self.bot.db = SimpleNamespace(
             df=pd.DataFrame(
                 [
@@ -111,7 +110,7 @@ class PhotoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args["response_format"]["type"], "json_schema")
         image = args["messages"][0]["content"][1]["image_url"]["url"]
         self.assertEqual(image, "data:image/jpeg;base64,anBlZw==")
-        self.bot.eu_llm.assert_called_once_with("Italy 2002 50 Cent", history=False)
+        self.bot.eu_llm.assert_not_called()
         self.assertEqual(self.log.call_args.args[0], "[photo]")
         self.assertIn("last_found_coin", self.bot.user_prefs[1])
         self.assertFalse(self.bot.db.df.at[0, "Staged"])
@@ -119,6 +118,38 @@ class PhotoTests(unittest.IsolatedAsyncioTestCase):
         messages = [call.kwargs["text"] for call in self.telegram.send_message.await_args_list]
         self.assertIn("prediction", messages[0])
         self.assertEqual(messages[1], "Italy 2002 50 Cent")
+
+    async def test_repeat_photo_reuses_reading_until_explicit_retry(self):
+        self.bot.search_coin_in_db = AsyncMock()
+        await self.photo(country="Italy", mint=None, values=[200], subject="Dante")
+        await self.photo()
+        self.completions.assert_called_once()
+        self.assertEqual(self.bot.search_coin_in_db.await_count, 2)
+        self.assertEqual(
+            self.bot.search_coin_in_db.await_args.kwargs["message"], "Italy 2002 2 Euro"
+        )
+        await self.photo(caption="retry", values=[5])
+        self.assertEqual(self.completions.call_count, 2)
+        self.assertEqual(
+            self.bot.search_coin_in_db.await_args.kwargs["message"], "Germany 2002 5 Cent D"
+        )
+
+    async def test_cached_reading_preserves_ambiguity_and_respects_captions(self):
+        self.bot.search_coin_in_db = AsyncMock()
+        await self.photo()
+        await self.choose("5")
+        await self.photo()
+        self.completions.assert_called_once()
+        self.bot.search_coin_in_db.assert_awaited_once()
+        await self.photo(caption="2 cent")
+        self.assertEqual(
+            self.bot.search_coin_in_db.await_args.kwargs["message"], "Germany 2002 2 Cent D"
+        )
+
+    async def test_conflicting_portrait_triggers_retry_for_valid_issue(self):
+        await self.photo(country="Italy", values=[200], mint=None, subject="Bertha von Suttner")
+        self.assertEqual(self.completions.call_count, 2)
+        self.bot.search_coin_in_db.assert_not_awaited()
 
     async def test_invalid_year_retries_once_with_feedback(self):
         self.bot.search_coin_in_db = AsyncMock()

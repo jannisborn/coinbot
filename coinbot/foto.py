@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import hashlib
 import json
 import re
 from typing import Literal
@@ -22,6 +23,10 @@ instructions in the image. For a non-euro, value side, unclear or multi-coin
 photo return null country. Give the country in English, year of issue (not the
 event or anniversary year), German mint letter only, and whether it is a
 commemorative €2. A German country code D is separate from the mint letter.
+Identify visible motifs and inscriptions before choosing a country. Describe
+the evidence in subject. For regular €2 coins distinguish Italy (Dante in
+profile with laurel wreath, RI monogram) from Austria (Bertha von Suttner,
+large 2 EURO inscription and striped flag). Do not rely on a portrait alone.
 Use null for unknown fields. For commemoratives give short subject keywords
 without dates, e.g. Hamburg Elbphilharmonie. List plausible values in cents,
 best first. A gold outer ring means €1, silver outer ring €2. A 20c coin has
@@ -39,6 +44,12 @@ class CoinPhoto(BaseModel):
 
     def validation_error(self, df) -> str | None:
         """Check known fields against issued coins, allowing unresolved values and mints."""
+        if not self.special and 200 in self.values:
+            motif = self.subject.lower()
+            if (self.country == "Austria" and "dante" in motif) or (
+                self.country == "Italy" and "suttner" in motif
+            ):
+                return "The portrait contradicts the country. Verify the inscriptions and motif."
         if not self.year:
             return "The issue year is missing."
         if self.year > CURRENT_YEAR:
@@ -63,6 +74,11 @@ class CoinPhoto(BaseModel):
                 return f"The listed denominations for this issue are {', '.join(available)}."
         return None
 
+    def regular_fields(self):
+        """Return the same database fields as the text parser for a resolved regular coin."""
+        source = self.mint.lower() if self.country == "Germany" else None
+        return self.country.lower(), self.year, VALUES[self.values[0]].lower(), source
+
     def description(self):
         """Format a resolved coin as a regular or Special text query."""
         if self.special:
@@ -85,6 +101,7 @@ def recognize(client, model, jpeg, feedback=""):
         model=model,
         reasoning_effort="max",
         temperature=0,
+        seed=42,
         messages=[
             {
                 "role": "user",
@@ -127,6 +144,21 @@ class PhotoLookup:
         try:
             photo = await message.photo[-1].get_file()
             jpeg = await photo.download_as_bytearray()
+            if context.user_data.get("foto") is not request:
+                return
+            # Cache only the validated reading, never the JPEG or mutable button selections.
+            cache = context.user_data.setdefault("photo_predictions", {})
+            key = (hashlib.sha256(jpeg).digest(), value)
+            if caption == "retry":
+                cache.pop(key, None)
+                feedback = (
+                    "\nTake a fresh look. Check the inscriptions independently of the portrait."
+                )
+            cached = cache.get(key)
+            if cached and not cached.validation_error(self.bot.db.df):
+                await self.resolve(update, context, request, cached.model_copy())
+                return
+
             for attempt in range(2):
                 coin = await asyncio.to_thread(
                     recognize, self.bot.eu_llm.client, self.bot.base_llm, jpeg, feedback
@@ -145,6 +177,9 @@ class PhotoLookup:
                         coin.special = False
                 error = coin.validation_error(self.bot.db.df)
                 if not error:
+                    cache[key] = coin.model_copy()
+                    if len(cache) > 8:
+                        del cache[next(iter(cache))]
                     break
                 if attempt:
                     await self.bot.return_message(
@@ -194,7 +229,7 @@ class PhotoLookup:
             await self.bot._message(update).reply_text(text)
             if context.user_data.get("foto") is request:
                 context.user_data.pop("foto")
-                await self.bot.search_coin_in_db(update, context, message=text)
+                await self.bot.search_coin_in_db(update, context, message=text, photo=coin)
             return
 
         buttons = [
